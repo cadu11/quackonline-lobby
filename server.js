@@ -1,5 +1,5 @@
 // QuackOnline - servidor de salas (lobby)
-// Node.js 18+ sem dependencias externas. Fala WebSocket no caminho /ws.
+// Node.js 18+. Fala WebSocket no caminho /ws. Usa o pacote "pg" para o banco do ranking.
 //
 // O servidor so organiza: apelidos, lista de sessoes, chat, "pronto" e o repasse do codigo
 // do host. O jogo em si vai direto de um PC para o outro pelo DuckStation Netplay.
@@ -7,10 +7,17 @@
 'use strict';
 
 const http = require('http');
+const crypto = require('crypto');
+const ranking = require('./ranking');
+
+// contas e ranking (banco de dados Neon pela variavel DATABASE_URL)
+let store = ranking.createStore();
+store.init().catch((e) => {
+  console.error('Ranking: erro ao preparar o banco (', e.message, '). Usando memoria ate reiniciar.');
+  store = new ranking.MemoryStore();
+});
 
 const MAX_SPECTATORS = 2; // no maximo 2 pessoas assistindo (igual ao DuckStation, core/netplay.h)
-const crypto = require('crypto');
-
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const MAX_USERS = 500;
 const MAX_MESSAGE_BYTES = 8 * 1024;
@@ -208,6 +215,8 @@ function publicUser(u, viewer) {
     build: u.build,
     country: u.country || '',
     km: distanceKm(viewer, u),
+    rank: u.rank || '?',
+    rating: u.rating || 0,
   };
 }
 
@@ -226,6 +235,7 @@ function publicSession(s, viewer) {
     name: s.name,
     host: host ? host.nick : '?',
     hostCountry: host ? host.country || '' : '',
+    hostRank: host ? host.rank || '?' : '?',
     hostKm: distanceKm(viewer, host),
     game: s.game,
     serial: s.serial,
@@ -240,6 +250,11 @@ function publicSession(s, viewer) {
   };
 }
 
+// so e ranqueada se os dois jogadores escolherem "ranqueada"
+function bothRanked(s) {
+  return s.players.length === 2 && s.players.every((id) => s.mode[id] === 'ranked');
+}
+
 function sessionDetail(s) {
   const p1 = users.get(s.players[0]);
   const p2 = users.get(s.players[1]);
@@ -247,6 +262,8 @@ function sessionDetail(s) {
     ...publicSession(s, null),
     hostId: s.hostId,
     delay: s.delay,
+    ranked: bothRanked(s), // vai ser ranqueada se comecar agora
+    rankedMatch: !!s.rankedMatch, // a partida em andamento/ultima e ranqueada
     playersKm: p2 ? distanceKm(p1, p2) : -1, // distancia entre 1P e 2P (sugestao do atraso)
     members: s.players.map((id, index) => {
       const u = users.get(id);
@@ -257,6 +274,9 @@ function sessionDetail(s) {
         ready: !!s.ready[id],
         country: u ? u.country || '' : '',
         ping: u ? u.rtt || 0 : 0,
+        rank: u ? u.rank || '?' : '?',
+        rating: u ? u.rating || 0 : 0,
+        mode: s.mode[id] || '', // 'ranked', 'casual' ou '' (ainda nao escolheu)
       };
     }),
     watchers: s.spectators.map((id) => {
@@ -317,6 +337,266 @@ function lobbyChatLine(from, text, system) {
   broadcast({ type: 'chat', scope: 'lobby', ...line });
 }
 
+// ---------------------------------------------------------------------------
+// Entrada com apelido + senha (a conta e criada sozinha na primeira vez)
+// ---------------------------------------------------------------------------
+
+const MIN_PASSWORD = 4;
+
+async function login(u, msg) {
+  const nick = cleanText(msg.nick, MAX_NICK_LENGTH);
+  if (nick.length < 2) {
+    sendError(u, 'nick_short', [], 'O apelido precisa ter pelo menos 2 letras.', 'nick');
+    return;
+  }
+  const password = typeof msg.password === 'string' ? msg.password : '';
+  if (typeof msg.password !== 'string') {
+    // QuackOnline antigo (sem campo de senha)
+    sendError(u, 'need_update', [], 'Atualize o QuackOnline para a versão nova (com senha e ranking).', 'nick');
+    return;
+  }
+  if (password.length < MIN_PASSWORD || password.length > 64) {
+    sendError(u, 'password_short', [String(MIN_PASSWORD)], `A senha precisa ter pelo menos ${MIN_PASSWORD} caracteres.`, 'nick');
+    return;
+  }
+
+  const nickKey = nick.toLowerCase();
+  let player = await store.getPlayer(nickKey);
+  let created = false;
+  if (!player) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    player = await store.createPlayer(nick, nickKey, salt, ranking.hashPassword(password, salt));
+    if (!player) player = await store.getPlayer(nickKey); // alguem criou no mesmo instante
+    else created = true;
+  }
+  if (!created && !ranking.checkPassword(password, player.salt, player.pass_hash)) {
+    sendError(u, 'wrong_login', [], 'Senha errada para esse apelido. Se o apelido não é seu, escolha outro.', 'nick');
+    return;
+  }
+  if (u.conn.closed) return;
+
+  // a mesma conta aberta em outro lugar: a conexao antiga sai
+  for (const o of [...users.values()]) {
+    if (o !== u && o.loggedIn && o.nick.toLowerCase() === nickKey) o.conn.close();
+  }
+
+  u.nick = player.nick;
+  u.build = cleanText(msg.build, 40);
+  u.playerId = player.id;
+  setRankInfo(u, player);
+  u.loggedIn = true;
+  u.conn.send({
+    type: 'welcome',
+    you: { id: u.id, nick: u.nick, rank: u.rank, rating: u.rating, created },
+    users: usersFor(u),
+    sessions: sessionsFor(u),
+    chat: lobbyChat,
+  });
+  broadcastUsers();
+}
+
+function setRankInfo(u, player) {
+  const pub = ranking.publicPlayer(player);
+  u.rank = pub.rank;
+  u.rating = pub.rating;
+  u.games = pub.games;
+  u.record = { wins: pub.wins, draws: pub.draws, losses: pub.losses };
+}
+
+// ---------------------------------------------------------------------------
+// Resultado das partidas: os dois jogadores informam o placar; so conta se for igual
+// ---------------------------------------------------------------------------
+
+const RESULT_TIMEOUT_MS = 3 * 60 * 1000;
+let nextResultId = 1;
+
+function askResult(s) {
+  const host = users.get(s.players[0]);
+  const guest = users.get(s.players[1]);
+  if (!host || !guest || !host.playerId || !guest.playerId) return;
+  if (s.result) finishResult(s, 'timeout');
+
+  const r = {
+    id: nextResultId++,
+    users: [host.id, guest.id],
+    playerIds: [host.playerId, guest.playerId],
+    nicks: [host.nick, guest.nick],
+    reports: new Map(),
+    timer: null,
+  };
+  r.timer = setTimeout(() => finishResult(s, 'timeout'), RESULT_TIMEOUT_MS);
+  s.result = r;
+  for (const id of r.users) {
+    const m = users.get(id);
+    if (m) {
+      m.conn.send({
+        type: 'report_result',
+        id: r.id,
+        p1: { nick: r.nicks[0] },
+        p2: { nick: r.nicks[1] },
+        timeout: RESULT_TIMEOUT_MS / 1000,
+      });
+    }
+  }
+}
+
+function finishResult(s, outcome, info) {
+  const r = s.result;
+  if (!r) return;
+  clearTimeout(r.timer);
+  s.result = null;
+  for (const id of r.users) {
+    const m = users.get(id);
+    if (m) m.conn.send({ type: 'result_closed', id: r.id });
+  }
+  if (outcome === 'timeout') {
+    sessionChat(s, '', 'Resultado não informado pelos dois jogadores: a partida não contou para o ranking.', true, 'result_timeout');
+  } else if (outcome === 'mismatch') {
+    sessionChat(s, '', 'Os resultados enviados não batem: a partida não contou para o ranking.', true, 'result_mismatch');
+  } else if (outcome === 'ok') {
+    const [g1, g2] = info.goals;
+    const d1 = info.change.delta1;
+    const d2 = info.change.delta2;
+    const sign = (d) => (d >= 0 ? `+${d}` : `${d}`);
+    sessionChat(
+      s,
+      '',
+      `Resultado confirmado: ${r.nicks[0]} ${g1} x ${g2} ${r.nicks[1]} (${sign(d1)} / ${sign(d2)} pontos)`,
+      true,
+      'result_ok',
+      [r.nicks[0], String(g1), String(g2), r.nicks[1], sign(d1), sign(d2)]
+    );
+  }
+  sendSessionToMembers(s);
+}
+
+async function receiveResult(u, msg) {
+  const s = sessions.get(u.sessionId);
+  if (!s || !s.result || s.result.id !== parseInt(msg.id, 10)) return;
+  const r = s.result;
+  if (!r.users.includes(u.id)) return;
+  const g1 = parseInt(msg.g1, 10);
+  const g2 = parseInt(msg.g2, 10);
+  if (!Number.isInteger(g1) || !Number.isInteger(g2) || g1 < 0 || g2 < 0 || g1 > 99 || g2 > 99) return;
+
+  r.reports.set(u.id, [g1, g2]);
+  if (r.reports.size < 2) {
+    sessionChat(s, '', `${u.nick} enviou o resultado. Esperando o outro jogador...`, true, 'result_waiting', [u.nick]);
+    return;
+  }
+
+  const [a, b] = r.users.map((id) => r.reports.get(id));
+  if (a[0] !== b[0] || a[1] !== b[1]) {
+    finishResult(s, 'mismatch');
+    return;
+  }
+
+  clearTimeout(r.timer);
+  try {
+    const change = await store.applyResult(r.playerIds[0], r.playerIds[1], a[0], a[1]);
+    if (!change) {
+      finishResult(s, 'mismatch');
+      return;
+    }
+    // atualiza a letra/pontos de quem esta online
+    for (const p of [change.p1, change.p2]) {
+      for (const m of users.values()) if (m.playerId === p.id) setRankInfo(m, p);
+    }
+    if (s.result === r) finishResult(s, 'ok', { goals: a, change });
+    broadcastUsers();
+    broadcastSessions();
+  } catch (e) {
+    console.error('erro ao gravar resultado:', e.message);
+    if (s.result === r) finishResult(s, 'timeout');
+  }
+}
+
+async function sendRanking(u) {
+  try {
+    const list = await store.top(50);
+    u.conn.send({ type: 'ranking', list: list.map(ranking.publicPlayer), persistent: !!store.persistent });
+  } catch (e) {
+    console.error('erro ao ler ranking:', e.message);
+    sendError(u, 'ranking_failed', [], 'Não foi possível carregar o ranking agora.');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Salas e desafios
+// ---------------------------------------------------------------------------
+
+function createSession(u, msg) {
+  if (u.sessionId) leaveSession(u);
+  cancelChallenge(u, 'cancelled');
+  const name = cleanText(msg.name, MAX_SESSION_NAME) || `Sala de ${u.nick}`;
+  const s = {
+    id: nextSessionId++,
+    name,
+    hostId: u.id,
+    password: cleanText(msg.password, 30),
+    game: cleanText(msg.game, 80),
+    serial: cleanText(msg.serial, 20),
+    build: u.build,
+    maxPlayers: 2,
+    delay: 2, // atraso de entrada (quadros), o host escolhe na sessao
+    allowSpectators: msg.allowSpectators !== false, // o host decide se outras pessoas podem assistir
+    players: [u.id],
+    spectators: [],
+    ready: { [u.id]: false },
+    mode: {}, // escolha de cada jogador: 'ranked' ou 'casual'
+    rankedMatch: false,
+    status: 'waiting',
+    hostCode: '',
+    chat: [],
+  };
+  sessions.set(s.id, s);
+  u.sessionId = s.id;
+  sessionChat(s, '', `${u.nick} criou a sessão.`, true, 'created', [u.nick]);
+  sendSessionToMembers(s);
+  broadcastSessions();
+  broadcastUsers();
+  return s;
+}
+
+const CHALLENGE_TIMEOUT_MS = 30 * 1000;
+const challenges = new Map();
+let nextChallengeId = 1;
+
+function finishChallenge(c) {
+  clearTimeout(c.timer);
+  challenges.delete(c.id);
+  const from = users.get(c.fromId);
+  const to = users.get(c.toId);
+  if (from && from.challengeOut === c.id) from.challengeOut = 0;
+  if (to && to.challengeFrom === c.id) to.challengeFrom = 0;
+}
+
+function expireChallenge(id) {
+  const c = challenges.get(id);
+  if (!c) return;
+  finishChallenge(c);
+  const from = users.get(c.fromId);
+  const to = users.get(c.toId);
+  if (from) from.conn.send({ type: 'challenge_result', result: 'expired', nick: to ? to.nick : '?' });
+  if (to) to.conn.send({ type: 'challenge_closed', id });
+}
+
+// cancela o desafio que "u" fez (ou recebeu, se ele sair)
+function cancelChallenge(u, reason) {
+  const out = challenges.get(u.challengeOut);
+  if (out) {
+    finishChallenge(out);
+    const to = users.get(out.toId);
+    if (to) to.conn.send({ type: 'challenge_closed', id: out.id });
+  }
+  const incoming = challenges.get(u.challengeFrom);
+  if (incoming && reason === 'left') {
+    finishChallenge(incoming);
+    const from = users.get(incoming.fromId);
+    if (from) from.conn.send({ type: 'challenge_result', result: 'left', nick: u.nick });
+  }
+}
+
 function sendError(u, key, args, text, code) {
   const msg = { type: 'error', key, args: args || [], text };
   if (code) msg.code = code;
@@ -332,6 +612,7 @@ function leaveSession(u, reason) {
   s.players = s.players.filter((id) => id !== u.id);
   s.spectators = s.spectators.filter((id) => id !== u.id);
   delete s.ready[u.id];
+  delete s.mode[u.id];
 
   if (wasHost || s.players.length === 0) {
     // sem host a sessao acaba
@@ -383,34 +664,16 @@ function handleMessage(u, msg) {
   }
 
   if (!u.loggedIn) {
-    if (type !== 'hello') return;
-
-    const nick = cleanText(msg.nick, MAX_NICK_LENGTH);
-    if (nick.length < 2) {
-      sendError(u, 'nick_short', [], 'O apelido precisa ter pelo menos 2 letras.', 'nick');
-      return;
-    }
-    // mesmo apelido vindo do mesmo IP = o programa foi reaberto: derruba a conexao antiga
-    for (const o of [...users.values()]) {
-      if (o !== u && o.loggedIn && o.nick.toLowerCase() === nick.toLowerCase() && o.ip && o.ip === u.ip) o.conn.close();
-    }
-    const taken = [...users.values()].some((o) => o.loggedIn && o.nick.toLowerCase() === nick.toLowerCase());
-    if (taken) {
-      sendError(u, 'nick_taken', [], 'Esse apelido já está em uso. Escolha outro.', 'nick');
-      return;
-    }
-
-    u.nick = nick;
-    u.build = cleanText(msg.build, 40);
-    u.loggedIn = true;
-    u.conn.send({
-      type: 'welcome',
-      you: { id: u.id, nick: u.nick },
-      users: usersFor(u),
-      sessions: sessionsFor(u),
-      chat: lobbyChat,
-    });
-    broadcastUsers();
+    if (type !== 'hello' || u.loggingIn) return;
+    u.loggingIn = true;
+    login(u, msg)
+      .catch((e) => {
+        console.error('erro no login:', e.message);
+        sendError(u, 'login_failed', [], 'Não foi possível entrar agora. Tente de novo em alguns segundos.', 'nick');
+      })
+      .finally(() => {
+        u.loggingIn = false;
+      });
     return;
   }
 
@@ -428,29 +691,91 @@ function handleMessage(u, msg) {
     }
 
     case 'create_session': {
-      if (u.sessionId) leaveSession(u);
-      const name = cleanText(msg.name, MAX_SESSION_NAME) || `Sala de ${u.nick}`;
-      const s = {
-        id: nextSessionId++,
-        name,
-        hostId: u.id,
-        password: cleanText(msg.password, 30),
+      createSession(u, msg);
+      return;
+    }
+
+    case 'result': {
+      receiveResult(u, msg).catch((e) => console.error('erro no resultado:', e.message));
+      return;
+    }
+
+    case 'ranking': {
+      sendRanking(u);
+      return;
+    }
+
+    case 'challenge': {
+      // desafio direto (como no Fightcade): "u" desafia "target"
+      const target = users.get(parseInt(msg.to, 10));
+      if (!target || !target.loggedIn || target === u) return;
+      if (target.build !== u.build) {
+        sendError(u, 'other_version', [target.build], `Esse jogador usa outra versão (${target.build}).`);
+        return;
+      }
+      if (target.sessionId) {
+        sendError(u, 'challenge_busy', [target.nick], `${target.nick} já está numa sala.`);
+        return;
+      }
+      if (target.challengeFrom && challenges.has(target.challengeFrom)) {
+        sendError(u, 'challenge_pending', [target.nick], `${target.nick} já está respondendo outro desafio.`);
+        return;
+      }
+      cancelChallenge(u, 'cancelled');
+      const c = {
+        id: nextChallengeId++,
+        fromId: u.id,
+        toId: target.id,
         game: cleanText(msg.game, 80),
-        serial: cleanText(msg.serial, 20),
-        build: u.build,
-        maxPlayers: 2,
-        delay: 2, // atraso de entrada (quadros), o host escolhe na sessao
-        allowSpectators: msg.allowSpectators !== false, // o host decide se outras pessoas podem assistir
-        players: [u.id],
-        spectators: [],
-        ready: { [u.id]: false },
-        status: 'waiting',
-        hostCode: '',
-        chat: [],
+        timer: setTimeout(() => expireChallenge(c.id), CHALLENGE_TIMEOUT_MS),
       };
-      sessions.set(s.id, s);
+      challenges.set(c.id, c);
+      u.challengeOut = c.id;
+      target.challengeFrom = c.id;
+      target.conn.send({
+        type: 'challenged',
+        id: c.id,
+        from: { id: u.id, nick: u.nick, country: u.country || '' },
+        game: c.game,
+        km: distanceKm(u, target),
+        timeout: CHALLENGE_TIMEOUT_MS / 1000,
+      });
+      u.conn.send({ type: 'challenge_sent', id: c.id, to: { id: target.id, nick: target.nick } });
+      return;
+    }
+
+    case 'challenge_cancel': {
+      cancelChallenge(u, 'cancelled');
+      return;
+    }
+
+    case 'challenge_reply': {
+      const c = challenges.get(parseInt(msg.id, 10));
+      if (!c || c.toId !== u.id) return;
+      const from = users.get(c.fromId);
+      finishChallenge(c);
+      if (!from || !from.loggedIn) return;
+      if (!msg.accept) {
+        from.conn.send({ type: 'challenge_result', result: 'declined', nick: u.nick });
+        return;
+      }
+      if (from.sessionId && sessions.get(from.sessionId) && sessions.get(from.sessionId).status !== 'waiting') {
+        u.conn.send({ type: 'challenge_result', result: 'busy', nick: from.nick });
+        return;
+      }
+      // aceito: cria a sala com quem desafiou como host e coloca quem aceitou como 2P (ja pronto)
+      const s = createSession(from, {
+        name: `${from.nick} x ${u.nick}`,
+        password: '',
+        game: c.game,
+        serial: '',
+        allowSpectators: true,
+      });
+      if (u.sessionId) leaveSession(u);
       u.sessionId = s.id;
-      sessionChat(s, '', `${u.nick} criou a sessão.`, true, 'created', [u.nick]);
+      s.players.push(u.id);
+      s.ready[u.id] = true;
+      sessionChat(s, '', `${u.nick} aceitou o desafio!`, true, 'challenge_accepted', [u.nick]);
       sendSessionToMembers(s);
       broadcastSessions();
       broadcastUsers();
@@ -562,6 +887,21 @@ function handleMessage(u, msg) {
       return;
     }
 
+    case 'set_mode': {
+      // cada jogador escolhe ranqueada ou amistosa antes de comecar
+      const s = sessions.get(u.sessionId);
+      if (!s || !s.players.includes(u.id) || s.status !== 'waiting') return;
+      const mode = msg.ranked ? 'ranked' : 'casual';
+      if (s.mode[u.id] === mode) return;
+      s.mode[u.id] = mode;
+      // mudou a escolha: o outro precisa confirmar "pronto" de novo
+      for (const id of s.players) if (id !== s.hostId && id !== u.id) s.ready[id] = false;
+      if (mode === 'ranked') sessionChat(s, '', `${u.nick} quer partida RANQUEADA.`, true, 'mode_ranked', [u.nick]);
+      else sessionChat(s, '', `${u.nick} quer partida AMISTOSA.`, true, 'mode_casual', [u.nick]);
+      sendSessionToMembers(s);
+      return;
+    }
+
     case 'set_ready': {
       const s = sessions.get(u.sessionId);
       if (!s || !s.players.includes(u.id)) return;
@@ -577,13 +917,21 @@ function handleMessage(u, msg) {
         sendError(u, 'wait_second', [], 'Espere o segundo jogador entrar.');
         return;
       }
+      const noMode = s.players.filter((id) => !s.mode[id]);
+      if (noMode.length) {
+        sendError(u, 'choose_mode', [], 'Os dois jogadores precisam escolher: ranqueada ou amistosa.');
+        return;
+      }
       const notReady = s.players.filter((id) => id !== s.hostId && !s.ready[id]);
       if (notReady.length) {
         sendError(u, 'not_ready', [], 'O outro jogador ainda não marcou "pronto".');
         return;
       }
+      s.rankedMatch = bothRanked(s);
       s.status = 'starting';
       s.hostCode = '';
+      if (s.rankedMatch) sessionChat(s, '', 'Partida RANQUEADA: no final os dois informam o placar.', true, 'match_is_ranked');
+      else sessionChat(s, '', 'Partida AMISTOSA: não conta para o ranking.', true, 'match_is_casual');
       sessionChat(s, '', 'Abrindo o DuckStation do host...', true, 'opening_host');
       sendSessionToMembers(s);
       broadcastSessions();
@@ -619,11 +967,13 @@ function handleMessage(u, msg) {
       // o host fechou a partida: a sessao volta a esperar
       const s = sessions.get(u.sessionId);
       if (!s || s.hostId !== u.id) return;
+      const wasPlaying = s.status === 'playing' && s.players.length === 2 && s.rankedMatch;
       s.status = 'waiting';
       s.hostCode = '';
       for (const id of s.players) s.ready[id] = false;
       sessionChat(s, '', 'A partida terminou.', true, 'match_ended');
       sendSessionToMembers(s);
+      if (wasPlaying) askResult(s); // so na ranqueada: os dois informam o placar
       broadcastSessions();
       broadcastUsers();
       return;
@@ -739,7 +1089,7 @@ const server = http.createServer((req, res) => {
   // pagina simples (tambem serve para "acordar" o servidor em hospedagens gratuitas)
   const body = JSON.stringify({
     name: 'QuackOnline lobby',
-    version: 10,
+    version: 13,
     ok: true,
     users: [...users.values()].filter((u) => u.loggedIn).length,
     sessions: sessions.size,
@@ -769,7 +1119,18 @@ server.on('upgrade', (req, socket) => {
   );
 
   const ip = clientIp(req);
-  const user = { id: nextUserId++, nick: '', build: '', loggedIn: false, sessionId: 0, conn: null, country: '', ip };
+  const user = {
+    id: nextUserId++,
+    nick: '',
+    build: '',
+    loggedIn: false,
+    sessionId: 0,
+    conn: null,
+    country: '',
+    ip,
+    challengeOut: 0, // desafio que ele fez
+    challengeFrom: 0, // desafio que ele recebeu
+  };
   // pais do jogador pelo IP (bandeira na lista); o IP fica so na memoria enquanto ele esta conectado
   lookupGeo(ip).then((geo) => {
     if (!geo || !users.has(user.id)) return;
@@ -794,6 +1155,7 @@ server.on('upgrade', (req, socket) => {
     },
     () => {
       const wasLoggedIn = user.loggedIn;
+      cancelChallenge(user, 'left');
       if (user.sessionId) leaveSession(user, `${user.nick} (host) desconectou. A sessão foi fechada.`);
       users.delete(user.id);
       if (wasLoggedIn) {
