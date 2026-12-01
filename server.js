@@ -407,7 +407,8 @@ function setRankInfo(u, player) {
 // Resultado das partidas: os dois jogadores informam o placar; so conta se for igual
 // ---------------------------------------------------------------------------
 
-const RESULT_TIMEOUT_MS = 3 * 60 * 1000;
+const RESULT_TIMEOUT_MS = 10 * 60 * 1000; // tempo para os dois informarem os placares
+const MAX_RESULT_GAMES = 20; // partidas por sessao do emulador
 let nextResultId = 1;
 
 function askResult(s) {
@@ -435,6 +436,7 @@ function askResult(s) {
         p1: { nick: r.nicks[0] },
         p2: { nick: r.nicks[1] },
         timeout: RESULT_TIMEOUT_MS / 1000,
+        maxGames: MAX_RESULT_GAMES,
       });
     }
   }
@@ -454,10 +456,29 @@ function finishResult(s, outcome, info) {
   } else if (outcome === 'mismatch') {
     sessionChat(s, '', 'Os resultados enviados não batem: a partida não contou para o ranking.', true, 'result_mismatch');
   } else if (outcome === 'ok') {
-    const [g1, g2] = info.goals;
+    const games = info.goals;
     const d1 = info.change.delta1;
     const d2 = info.change.delta2;
     const sign = (d) => (d >= 0 ? `+${d}` : `${d}`);
+    if (games.length > 1) {
+      // varias partidas: placar somado e vitorias de cada um
+      const g1 = games.reduce((t, g) => t + g[0], 0);
+      const g2 = games.reduce((t, g) => t + g[1], 0);
+      const w1 = games.filter((g) => g[0] > g[1]).length;
+      const w2 = games.filter((g) => g[1] > g[0]).length;
+      const dr = games.length - w1 - w2;
+      sessionChat(
+        s,
+        '',
+        `Resultados confirmados (${games.length} partidas): ${r.nicks[0]} ${w1} vitória(s), ${r.nicks[1]} ${w2} vitória(s), ${dr} empate(s). Gols: ${g1} x ${g2}. Pontos: ${r.nicks[0]} ${sign(d1)}, ${r.nicks[1]} ${sign(d2)}`,
+        true,
+        'result_ok_multi',
+        [r.nicks[0], r.nicks[1], String(games.length), String(w1), String(w2), String(dr), `${g1} x ${g2}`, sign(d1), sign(d2)]
+      );
+      sendSessionToMembers(s);
+      return;
+    }
+    const [g1, g2] = games[0];
     sessionChat(
       s,
       '',
@@ -475,25 +496,33 @@ async function receiveResult(u, msg) {
   if (!s || !s.result || s.result.id !== parseInt(msg.id, 10)) return;
   const r = s.result;
   if (!r.users.includes(u.id)) return;
-  const g1 = parseInt(msg.g1, 10);
-  const g2 = parseInt(msg.g2, 10);
-  if (!Number.isInteger(g1) || !Number.isInteger(g2) || g1 < 0 || g2 < 0 || g1 > 99 || g2 > 99) return;
+  // lista de placares (varias partidas antes de fechar o emulador); a versao antiga manda so g1/g2
+  const raw = Array.isArray(msg.games) ? msg.games : [[msg.g1, msg.g2]];
+  if (raw.length < 1 || raw.length > MAX_RESULT_GAMES) return;
+  const games = [];
+  for (const game of raw) {
+    if (!Array.isArray(game) || game.length !== 2) return;
+    const g1 = parseInt(game[0], 10);
+    const g2 = parseInt(game[1], 10);
+    if (!Number.isInteger(g1) || !Number.isInteger(g2) || g1 < 0 || g2 < 0 || g1 > 99 || g2 > 99) return;
+    games.push([g1, g2]);
+  }
 
-  r.reports.set(u.id, [g1, g2]);
+  r.reports.set(u.id, games);
   if (r.reports.size < 2) {
     sessionChat(s, '', `${u.nick} enviou o resultado. Esperando o outro jogador...`, true, 'result_waiting', [u.nick]);
     return;
   }
 
   const [a, b] = r.users.map((id) => r.reports.get(id));
-  if (a[0] !== b[0] || a[1] !== b[1]) {
+  if (JSON.stringify(a) !== JSON.stringify(b)) {
     finishResult(s, 'mismatch');
     return;
   }
 
   clearTimeout(r.timer);
   try {
-    const change = await store.applyResult(r.playerIds[0], r.playerIds[1], a[0], a[1]);
+    const change = await store.applyResults(r.playerIds[0], r.playerIds[1], a);
     if (!change) {
       finishResult(s, 'mismatch');
       return;
@@ -1089,7 +1118,7 @@ const server = http.createServer((req, res) => {
   // pagina simples (tambem serve para "acordar" o servidor em hospedagens gratuitas)
   const body = JSON.stringify({
     name: 'QuackOnline lobby',
-    version: 13,
+    version: 14,
     ok: true,
     users: [...users.values()].filter((u) => u.loggedIn).length,
     sessions: sessions.size,

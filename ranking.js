@@ -75,6 +75,9 @@ function publicPlayer(p) {
     wins: p.wins,
     draws: p.draws,
     losses: p.losses,
+    goalsFor: p.goals_for || 0,
+    goalsAgainst: p.goals_against || 0,
+    goalDiff: (p.goals_for || 0) - (p.goals_against || 0),
     rank: rankLetter(p.rating, p.games),
   };
 }
@@ -110,23 +113,29 @@ class MemoryStore {
       wins: 0,
       draws: 0,
       losses: 0,
+      goals_for: 0,
+      goals_against: 0,
     };
     this.players.set(nickKey, p);
     return p;
   }
 
-  async applyResult(id1, id2, goals1, goals2) {
+  // games = [[gols1, gols2], ...]: cada partida conta separado, uma depois da outra
+  async applyResults(id1, id2, games) {
     const all = [...this.players.values()];
     const a = all.find((p) => p.id === id1);
     const b = all.find((p) => p.id === id2);
     if (!a || !b) return null;
-    return applyToPlayers(a, b, goals1, goals2, (match) => this.matches.push(match));
+    return applySeries(a, b, games, (match) => this.matches.push(match));
   }
 
   async top(limit) {
     return [...this.players.values()]
       .filter((p) => p.games > 0)
-      .sort((x, y) => y.rating - x.rating || y.wins - x.wins)
+      .sort(
+        (x, y) =>
+          y.rating - x.rating || y.goals_for - y.goals_against - (x.goals_for - x.goals_against) || y.wins - x.wins
+      )
       .slice(0, limit);
   }
 }
@@ -142,6 +151,10 @@ function applyToPlayers(a, b, goals1, goals2, saveMatch) {
   b.rating += deltaB;
   a.games++;
   b.games++;
+  a.goals_for = (a.goals_for || 0) + goals1;
+  a.goals_against = (a.goals_against || 0) + goals2;
+  b.goals_for = (b.goals_for || 0) + goals2;
+  b.goals_against = (b.goals_against || 0) + goals1;
   if (scoreA === 1) {
     a.wins++;
     b.losses++;
@@ -154,6 +167,18 @@ function applyToPlayers(a, b, goals1, goals2, saveMatch) {
   }
   saveMatch({ p1: a.id, p2: b.id, goals1, goals2, delta1: deltaA, delta2: deltaB, at: new Date() });
   return { p1: a, p2: b, delta1: deltaA, delta2: deltaB };
+}
+
+// varias partidas seguidas entre os mesmos dois jogadores
+function applySeries(a, b, games, saveMatch) {
+  let delta1 = 0;
+  let delta2 = 0;
+  for (const [g1, g2] of games) {
+    const r = applyToPlayers(a, b, g1, g2, saveMatch);
+    delta1 += r.delta1;
+    delta2 += r.delta2;
+  }
+  return { p1: a, p2: b, delta1, delta2 };
 }
 
 // ---------------------------------------------------------------------------
@@ -204,6 +229,8 @@ class PostgresStore {
         delta2 INTEGER NOT NULL,
         played_at TIMESTAMPTZ NOT NULL DEFAULT now()
       );
+      ALTER TABLE players ADD COLUMN IF NOT EXISTS goals_for INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE players ADD COLUMN IF NOT EXISTS goals_against INTEGER NOT NULL DEFAULT 0;
     `);
   }
 
@@ -221,7 +248,7 @@ class PostgresStore {
     return r.rows[0] || null;
   }
 
-  async applyResult(id1, id2, goals1, goals2) {
+  async applyResults(id1, id2, games) {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
@@ -232,18 +259,21 @@ class PostgresStore {
         await client.query('ROLLBACK');
         return null;
       }
-      let match = null;
-      const result = applyToPlayers(a, b, goals1, goals2, (m) => (match = m));
+      const matches = [];
+      const result = applySeries(a, b, games, (m) => matches.push(m));
       for (const p of [a, b]) {
         await client.query(
-          'UPDATE players SET rating = $2, games = $3, wins = $4, draws = $5, losses = $6 WHERE id = $1',
-          [p.id, p.rating, p.games, p.wins, p.draws, p.losses]
+          `UPDATE players SET rating = $2, games = $3, wins = $4, draws = $5, losses = $6,
+             goals_for = $7, goals_against = $8 WHERE id = $1`,
+          [p.id, p.rating, p.games, p.wins, p.draws, p.losses, p.goals_for, p.goals_against]
         );
       }
-      await client.query(
-        'INSERT INTO matches (p1, p2, goals1, goals2, delta1, delta2) VALUES ($1, $2, $3, $4, $5, $6)',
-        [match.p1, match.p2, match.goals1, match.goals2, match.delta1, match.delta2]
-      );
+      for (const match of matches) {
+        await client.query(
+          'INSERT INTO matches (p1, p2, goals1, goals2, delta1, delta2) VALUES ($1, $2, $3, $4, $5, $6)',
+          [match.p1, match.p2, match.goals1, match.goals2, match.delta1, match.delta2]
+        );
+      }
       await client.query('COMMIT');
       return result;
     } catch (e) {
@@ -256,7 +286,7 @@ class PostgresStore {
 
   async top(limit) {
     const r = await this.pool.query(
-      'SELECT * FROM players WHERE games > 0 ORDER BY rating DESC, wins DESC LIMIT $1',
+      'SELECT * FROM players WHERE games > 0 ORDER BY rating DESC, (goals_for - goals_against) DESC, wins DESC LIMIT $1',
       [limit]
     );
     return r.rows;
