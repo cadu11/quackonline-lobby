@@ -369,6 +369,16 @@ async function login(u, msg) {
     if (!player) player = await store.getPlayer(nickKey); // alguem criou no mesmo instante
     else created = true;
   }
+  let passwordWasReset = false;
+  if (!created && !player.pass_hash) {
+    // um administrador apagou a senha: a senha digitada agora vira a nova senha
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = ranking.hashPassword(password, salt);
+    await store.setPassword(player.id, salt, hash);
+    player.salt = salt;
+    player.pass_hash = hash;
+    passwordWasReset = true;
+  }
   if (!created && !ranking.checkPassword(password, player.salt, player.pass_hash)) {
     sendError(u, 'wrong_login', [], 'Senha errada para esse apelido. Se o apelido não é seu, escolha outro.', 'nick');
     return;
@@ -392,7 +402,76 @@ async function login(u, msg) {
     sessions: sessionsFor(u),
     chat: lobbyChat,
   });
+  if (passwordWasReset) {
+    privateLine(u, 'Sua senha foi redefinida: a senha que você acabou de digitar é a sua nova senha.', 'password_was_reset', []);
+  }
   broadcastUsers();
+}
+
+// ---------------------------------------------------------------------------
+// Administradores (Render > Environment > ADMIN_NICKS, ex.: "Cadu,Frances")
+// ---------------------------------------------------------------------------
+
+const ADMIN_NICKS = new Set(
+  (process.env.ADMIN_NICKS || '')
+    .split(',')
+    .map((n) => n.trim().toLowerCase())
+    .filter(Boolean)
+);
+
+function isAdmin(u) {
+  return u.loggedIn && !!u.playerId && ADMIN_NICKS.has(u.nick.toLowerCase());
+}
+
+function sendChatText(u, msg, text) {
+  if (msg.scope === 'session') {
+    const s = sessions.get(u.sessionId);
+    if (s) sessionChat(s, u.nick, text, false);
+  } else {
+    lobbyChatLine(u.nick, text, false);
+  }
+}
+
+// mensagem do sistema so para uma pessoa
+function privateLine(u, text, key, args) {
+  const scope = u.sessionId ? 'session' : 'lobby'; // aparece no chat que a pessoa esta vendo
+  u.conn.send({ type: 'chat', scope, from: '', text, system: true, key, args: args || [], t: Date.now() });
+}
+
+// comandos que comecam com "/" no chat; retorna true se era comando (nao vai para o chat)
+async function chatCommand(u, text) {
+  if (!text.startsWith('/')) return false;
+  const [command, ...rest] = text.slice(1).trim().split(/\s+/);
+  const name = (command || '').toLowerCase();
+  if (name !== 'resetsenha' && name !== 'resetpassword' && name !== 'resetarsenha') return false;
+
+  if (!isAdmin(u)) {
+    privateLine(u, 'Esse comando é só para administradores.', 'admin_only', []);
+    return true;
+  }
+  const target = cleanText(rest.join(' '), MAX_NICK_LENGTH);
+  if (!target) {
+    privateLine(u, 'Use assim: /resetsenha apelido', 'reset_usage', []);
+    return true;
+  }
+  try {
+    const player = await store.resetPassword(target.toLowerCase());
+    if (!player) {
+      privateLine(u, `Não existe conta com o apelido ${target}.`, 'reset_not_found', [target]);
+      return true;
+    }
+    console.log(`senha apagada: ${player.nick} (por ${u.nick})`);
+    privateLine(
+      u,
+      `Senha de ${player.nick} apagada. Na próxima vez que ${player.nick} entrar, a senha digitada vira a nova senha.`,
+      'reset_done',
+      [player.nick]
+    );
+  } catch (e) {
+    console.error('erro ao apagar senha:', e.message);
+    privateLine(u, 'Não foi possível apagar a senha agora. Tente de novo.', 'reset_failed', []);
+  }
+  return true;
 }
 
 function setRankInfo(u, player) {
@@ -409,6 +488,7 @@ function setRankInfo(u, player) {
 
 const RESULT_TIMEOUT_MS = 10 * 60 * 1000; // tempo para os dois informarem os placares
 const MAX_RESULT_GAMES = 20; // partidas por sessao do emulador
+const TEAM_CODE = /^[a-z]{2}(-[a-z]{3})?$/;
 let nextResultId = 1;
 
 function askResult(s) {
@@ -424,6 +504,7 @@ function askResult(s) {
     nicks: [host.nick, guest.nick],
     reports: new Map(),
     timer: null,
+    ranked: !!s.rankedMatch,
   };
   r.timer = setTimeout(() => finishResult(s, 'timeout'), RESULT_TIMEOUT_MS);
   s.result = r;
@@ -437,9 +518,47 @@ function askResult(s) {
         p2: { nick: r.nicks[1] },
         timeout: RESULT_TIMEOUT_MS / 1000,
         maxGames: MAX_RESULT_GAMES,
+        ranked: r.ranked,
       });
     }
   }
+}
+
+// amistosa: so o historico pessoal (sem pontos de rank)
+function finishFriendly(s, r, outcome, info) {
+  if (outcome === 'timeout') {
+    sessionChat(s, '', 'Amistosa: o placar não foi informado pelos dois, então não foi para o histórico.', true, 'friendly_timeout');
+    return;
+  }
+  if (outcome === 'mismatch') {
+    sessionChat(s, '', 'Amistosa: os placares enviados não batem, então não foram para o histórico.', true, 'friendly_mismatch');
+    return;
+  }
+  const games = info.goals;
+  const g1 = games.reduce((t, g) => t + g[0], 0);
+  const g2 = games.reduce((t, g) => t + g[1], 0);
+  if (games.length === 1) {
+    sessionChat(
+      s,
+      '',
+      `Amistosa registrada no histórico: ${r.nicks[0]} ${g1} x ${g2} ${r.nicks[1]}`,
+      true,
+      'friendly_ok',
+      [r.nicks[0], String(g1), String(g2), r.nicks[1]]
+    );
+    return;
+  }
+  const w1 = games.filter((g) => g[0] > g[1]).length;
+  const w2 = games.filter((g) => g[1] > g[0]).length;
+  const dr = games.length - w1 - w2;
+  sessionChat(
+    s,
+    '',
+    `Amistosas registradas no histórico (${games.length} partidas): ${r.nicks[0]} ${w1} vitória(s), ${r.nicks[1]} ${w2} vitória(s), ${dr} empate(s). Gols: ${g1} x ${g2}`,
+    true,
+    'friendly_ok_multi',
+    [r.nicks[0], r.nicks[1], String(games.length), String(w1), String(w2), String(dr), `${g1} x ${g2}`]
+  );
 }
 
 function finishResult(s, outcome, info) {
@@ -450,6 +569,11 @@ function finishResult(s, outcome, info) {
   for (const id of r.users) {
     const m = users.get(id);
     if (m) m.conn.send({ type: 'result_closed', id: r.id });
+  }
+  if (!r.ranked) {
+    finishFriendly(s, r, outcome, info);
+    sendSessionToMembers(s);
+    return;
   }
   if (outcome === 'timeout') {
     sessionChat(s, '', 'Resultado não informado pelos dois jogadores: a partida não contou para o ranking.', true, 'result_timeout');
@@ -501,11 +625,13 @@ async function receiveResult(u, msg) {
   if (raw.length < 1 || raw.length > MAX_RESULT_GAMES) return;
   const games = [];
   for (const game of raw) {
-    if (!Array.isArray(game) || game.length !== 2) return;
+    if (!Array.isArray(game) || (game.length !== 2 && game.length !== 4)) return;
     const g1 = parseInt(game[0], 10);
     const g2 = parseInt(game[1], 10);
     if (!Number.isInteger(g1) || !Number.isInteger(g2) || g1 < 0 || g2 < 0 || g1 > 99 || g2 > 99) return;
-    games.push([g1, g2]);
+    // selecao de cada um (codigo da bandeira, ex.: "br", "gb-eng"); vazio = nao informada
+    const team = (t) => (typeof t === 'string' && TEAM_CODE.test(t) ? t : '');
+    games.push([g1, g2, team(game[2]), team(game[3])]);
   }
 
   r.reports.set(u.id, games);
@@ -522,6 +648,11 @@ async function receiveResult(u, msg) {
 
   clearTimeout(r.timer);
   try {
+    if (!r.ranked) {
+      const done = await store.applyFriendlies(r.playerIds[0], r.playerIds[1], a);
+      if (s.result === r) finishResult(s, done ? 'ok' : 'mismatch', { goals: a });
+      return;
+    }
     const change = await store.applyResults(r.playerIds[0], r.playerIds[1], a);
     if (!change) {
       finishResult(s, 'mismatch');
@@ -543,7 +674,19 @@ async function receiveResult(u, msg) {
 async function sendRanking(u) {
   try {
     const list = await store.top(50);
-    u.conn.send({ type: 'ranking', list: list.map(ranking.publicPlayer), persistent: !!store.persistent });
+    const totals = await store.friendlyTotals(50);
+    const recent = await store.recentFriendlies(50);
+    const mine = u.playerId ? await store.recentFriendlies(50, u.playerId) : [];
+    u.conn.send({
+      type: 'ranking',
+      list: list.map(ranking.publicPlayer),
+      persistent: !!store.persistent,
+      friendlies: {
+        totals: totals.map(ranking.publicFriendlyPlayer),
+        recent: recent.map(ranking.publicFriendlyMatch),
+        mine: mine.map(ranking.publicFriendlyMatch),
+      },
+    });
   } catch (e) {
     console.error('erro ao ler ranking:', e.message);
     sendError(u, 'ranking_failed', [], 'Não foi possível carregar o ranking agora.');
@@ -710,12 +853,15 @@ function handleMessage(u, msg) {
     case 'chat': {
       const text = cleanText(msg.text, MAX_CHAT_LENGTH);
       if (!text) return;
-      if (msg.scope === 'session') {
-        const s = sessions.get(u.sessionId);
-        if (s) sessionChat(s, u.nick, text, false);
-      } else {
-        lobbyChatLine(u.nick, text, false);
+      if (text.startsWith('/')) {
+        chatCommand(u, text)
+          .then((handled) => {
+            if (!handled) sendChatText(u, msg, text);
+          })
+          .catch((e) => console.error('erro no comando:', e.message));
+        return;
       }
+      sendChatText(u, msg, text);
       return;
     }
 
@@ -996,13 +1142,13 @@ function handleMessage(u, msg) {
       // o host fechou a partida: a sessao volta a esperar
       const s = sessions.get(u.sessionId);
       if (!s || s.hostId !== u.id) return;
-      const wasPlaying = s.status === 'playing' && s.players.length === 2 && s.rankedMatch;
+      const wasPlaying = s.status === 'playing' && s.players.length === 2;
       s.status = 'waiting';
       s.hostCode = '';
       for (const id of s.players) s.ready[id] = false;
       sessionChat(s, '', 'A partida terminou.', true, 'match_ended');
       sendSessionToMembers(s);
-      if (wasPlaying) askResult(s); // so na ranqueada: os dois informam o placar
+      if (wasPlaying) askResult(s); // os dois informam o placar (ranqueada: ranking; amistosa: so historico)
       broadcastSessions();
       broadcastUsers();
       return;
@@ -1118,7 +1264,7 @@ const server = http.createServer((req, res) => {
   // pagina simples (tambem serve para "acordar" o servidor em hospedagens gratuitas)
   const body = JSON.stringify({
     name: 'QuackOnline lobby',
-    version: 14,
+    version: 16,
     ok: true,
     users: [...users.values()].filter((u) => u.loggedIn).length,
     sessions: sessions.size,
