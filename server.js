@@ -432,6 +432,90 @@ function sendChatText(u, msg, text) {
   }
 }
 
+// /registrar ranqueada Jonas JorgePuerto 0x1 0x4 6x0 br ua
+//   tipo (ranqueada ou amistosa), os dois apelidos, os placares (gols do 1o apelido primeiro)
+//   e, se quiser, as selecoes dos dois no final (codigo da bandeira: br, ar, gb-eng...)
+const REGISTER_USAGE =
+  'Use assim: /registrar ranqueada Jonas Jorge 0x1 0x4 6x0 Brasil Ucrania  (ou amistosa; placar com os gols do 1º apelido primeiro; seleções no final são opcionais; nome com espaço vai junto: PaisDeGales, ArabiaSaudita)';
+
+async function registerCommand(u, args) {
+  const usage = () => privateLine(u, REGISTER_USAGE, 'register_usage', []);
+  if (args.length < 4) return usage();
+  const kind = args[0].toLowerCase();
+  const ranked = ['ranqueada', 'ranked', 'rank', 'clasificatoria'].includes(kind);
+  const friendly = ['amistosa', 'amistoso', 'casual', 'friendly'].includes(kind);
+  if (!ranked && !friendly) return usage();
+
+  const nick1 = cleanText(args[1], MAX_NICK_LENGTH);
+  const nick2 = cleanText(args[2], MAX_NICK_LENGTH);
+  let rest = args.slice(3);
+  let team1 = '';
+  let team2 = '';
+  if (rest.length >= 2 && teamFromText(rest[rest.length - 2]) && teamFromText(rest[rest.length - 1])) {
+    team1 = teamFromText(rest[rest.length - 2]);
+    team2 = teamFromText(rest[rest.length - 1]);
+    rest = rest.slice(0, -2);
+  }
+  const games = [];
+  for (const token of rest) {
+    const m = /^(\d{1,2})[xX\-:](\d{1,2})$/.exec(token);
+    if (!m) return usage();
+    games.push([parseInt(m[1], 10), parseInt(m[2], 10), team1, team2]);
+  }
+  if (!games.length || games.length > MAX_RESULT_GAMES) return usage();
+  if (!nick1 || !nick2 || nick1.toLowerCase() === nick2.toLowerCase()) return usage();
+
+  try {
+    const p1 = await store.getPlayer(nick1.toLowerCase());
+    const p2 = await store.getPlayer(nick2.toLowerCase());
+    if (!p1 || !p2) {
+      const missing = !p1 ? nick1 : nick2;
+      privateLine(u, `Não existe conta com o apelido ${missing}.`, 'reset_not_found', [missing]);
+      return;
+    }
+    const g1 = games.reduce((t, g) => t + g[0], 0);
+    const g2 = games.reduce((t, g) => t + g[1], 0);
+    const list = games.map((g) => `${g[0]}x${g[1]}`).join(', ');
+    const sign = (d) => (d >= 0 ? `+${d}` : `${d}`);
+
+    if (friendly) {
+      await store.applyFriendlies(p1.id, p2.id, games);
+      console.log(`amistosa registrada por ${u.nick}: ${p1.nick} ${list} ${p2.nick}`);
+      lobbyChatLine(
+        '',
+        `${u.nick} registrou amistosa(s): ${p1.nick} ${list} ${p2.nick} (gols ${g1} x ${g2}).`,
+        true,
+        'register_friendly',
+        [u.nick, p1.nick, list, p2.nick, `${g1} x ${g2}`]
+      );
+      if (u.sessionId) privateLine(u, `Registrado: amistosa(s) ${p1.nick} ${list} ${p2.nick}.`, '', []);
+      return;
+    }
+
+    const change = await store.applyResults(p1.id, p2.id, games);
+    if (!change) {
+      privateLine(u, 'Não foi possível registrar agora. Tente de novo.', 'reset_failed', []);
+      return;
+    }
+    for (const p of [change.p1, change.p2]) {
+      for (const m of users.values()) if (m.playerId === p.id) setRankInfo(m, p);
+    }
+    console.log(`ranqueada registrada por ${u.nick}: ${p1.nick} ${list} ${p2.nick}`);
+    lobbyChatLine(
+      '',
+      `${u.nick} registrou ranqueada(s): ${p1.nick} ${list} ${p2.nick}. Pontos: ${p1.nick} ${sign(change.delta1)}, ${p2.nick} ${sign(change.delta2)}`,
+      true,
+      'register_ranked',
+      [u.nick, p1.nick, list, p2.nick, sign(change.delta1), sign(change.delta2)]
+    );
+    if (u.sessionId) privateLine(u, `Registrado: ranqueada(s) ${p1.nick} ${list} ${p2.nick}.`, '', []);
+    broadcastUsers();
+  } catch (e) {
+    console.error('erro ao registrar:', e.message);
+    privateLine(u, 'Não foi possível registrar agora. Tente de novo.', 'reset_failed', []);
+  }
+}
+
 // mensagem do sistema so para uma pessoa
 function privateLine(u, text, key, args) {
   const scope = u.sessionId ? 'session' : 'lobby'; // aparece no chat que a pessoa esta vendo
@@ -443,6 +527,14 @@ async function chatCommand(u, text) {
   if (!text.startsWith('/')) return false;
   const [command, ...rest] = text.slice(1).trim().split(/\s+/);
   const name = (command || '').toLowerCase();
+  if (name === 'registrar' || name === 'register') {
+    if (!isAdmin(u)) {
+      privateLine(u, 'Esse comando é só para administradores.', 'admin_only', []);
+      return true;
+    }
+    await registerCommand(u, rest);
+    return true;
+  }
   if (name !== 'resetsenha' && name !== 'resetpassword' && name !== 'resetarsenha') return false;
 
   if (!isAdmin(u)) {
@@ -489,6 +581,82 @@ function setRankInfo(u, player) {
 const RESULT_TIMEOUT_MS = 10 * 60 * 1000; // tempo para os dois informarem os placares
 const MAX_RESULT_GAMES = 20; // partidas por sessao do emulador
 const TEAM_CODE = /^[a-z]{2}(-[a-z]{3})?$/;
+
+// nomes das selecoes do WE4 (pt, en, es) -> codigo da bandeira, para o /registrar aceitar o nome
+const TEAM_NAMES = new Map([
+  ['gb-eng', ['Inglaterra', 'England']],
+  ['gb-sct', ['Escócia', 'Scotland', 'Escocia']],
+  ['gb-wls', ['País de Gales', 'Wales', 'Gales']],
+  ['gb-nir', ['Irlanda do Norte', 'Northern Ireland', 'Irlanda del Norte']],
+  ['ie', ['Irlanda', 'Ireland']],
+  ['pt', ['Portugal']],
+  ['es', ['Espanha', 'Spain', 'España']],
+  ['fr', ['França', 'France', 'Francia']],
+  ['be', ['Bélgica', 'Belgium']],
+  ['nl', ['Holanda', 'Netherlands']],
+  ['ch', ['Suíça', 'Switzerland', 'Suiza']],
+  ['it', ['Itália', 'Italy', 'Italia']],
+  ['de', ['Alemanha', 'Germany', 'Alemania']],
+  ['dk', ['Dinamarca', 'Denmark']],
+  ['no', ['Noruega', 'Norway']],
+  ['se', ['Suécia', 'Sweden', 'Suecia']],
+  ['fi', ['Finlândia', 'Finland', 'Finlandia']],
+  ['pl', ['Polônia', 'Poland', 'Polonia']],
+  ['cz', ['República Tcheca', 'Czech Republic', 'República Checa']],
+  ['sk', ['Eslováquia', 'Slovakia', 'Eslovaquia']],
+  ['at', ['Áustria', 'Austria']],
+  ['hu', ['Hungria', 'Hungary', 'Hungría']],
+  ['ro', ['Romênia', 'Romania', 'Rumania']],
+  ['bg', ['Bulgária', 'Bulgaria']],
+  ['rs', ['Iugoslávia', 'Yugoslavia']],
+  ['hr', ['Croácia', 'Croatia', 'Croacia']],
+  ['si', ['Eslovênia', 'Slovenia', 'Eslovenia']],
+  ['gr', ['Grécia', 'Greece', 'Grecia']],
+  ['tr', ['Turquia', 'Turkey', 'Turquía']],
+  ['ru', ['Rússia', 'Russia', 'Rusia']],
+  ['ua', ['Ucrânia', 'Ukraine', 'Ucrania']],
+  ['il', ['Israel']],
+  ['ma', ['Marrocos', 'Morocco', 'Marruecos']],
+  ['tn', ['Tunísia', 'Tunisia', 'Túnez']],
+  ['eg', ['Egito', 'Egypt', 'Egipto']],
+  ['ng', ['Nigéria', 'Nigeria']],
+  ['cm', ['Camarões', 'Cameroon', 'Camerún']],
+  ['za', ['África do Sul', 'South Africa', 'Sudáfrica']],
+  ['us', ['Estados Unidos', 'United States']],
+  ['mx', ['México', 'Mexico']],
+  ['jm', ['Jamaica']],
+  ['ca', ['Canadá', 'Canada']],
+  ['co', ['Colômbia', 'Colombia']],
+  ['br', ['Brasil', 'Brazil']],
+  ['ar', ['Argentina']],
+  ['uy', ['Uruguai', 'Uruguay']],
+  ['cl', ['Chile']],
+  ['py', ['Paraguai', 'Paraguay']],
+  ['pe', ['Peru', 'Perú']],
+  ['ec', ['Equador', 'Ecuador']],
+  ['jp', ['Japão', 'Japan', 'Japón']],
+  ['kr', ['Coreia do Sul', 'South Korea', 'Corea del Sur']],
+  ['cn', ['China']],
+  ['sa', ['Arábia Saudita', 'Saudi Arabia', 'Arabia Saudita']],
+  ['ir', ['Irã', 'Iran', 'Irán']],
+  ['au', ['Austrália', 'Australia']]
+]);
+const EXTRA_TEAM_NAMES = { gales: 'gb-wls', eua: 'us', usa: 'us', coreia: 'kr', korea: 'kr', iugoslavia: 'rs', servia: 'rs', tchecia: 'cz', holland: 'nl', paisesbaixos: 'nl' };
+
+// "Brasil", "brasil", "BRASIL", "pais-de-gales", "PaisDeGales", "br" -> codigo
+function teamFromText(text) {
+  const raw = String(text || '').toLowerCase();
+  if (TEAM_CODE.test(raw) && [...TEAM_NAMES.keys()].includes(raw)) return raw;
+  const key = raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z]/g, '');
+  if (!key) return '';
+  if (EXTRA_TEAM_NAMES[key]) return EXTRA_TEAM_NAMES[key];
+  for (const [code, names] of TEAM_NAMES) {
+    for (const n of names) {
+      if (n.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z]/g, '') === key) return code;
+    }
+  }
+  return TEAM_CODE.test(raw) ? raw : '';
+}
 let nextResultId = 1;
 
 function askResult(s) {
@@ -1264,7 +1432,7 @@ const server = http.createServer((req, res) => {
   // pagina simples (tambem serve para "acordar" o servidor em hospedagens gratuitas)
   const body = JSON.stringify({
     name: 'QuackOnline lobby',
-    version: 16,
+    version: 18,
     ok: true,
     users: [...users.values()].filter((u) => u.loggedIn).length,
     sessions: sessions.size,
