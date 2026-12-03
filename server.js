@@ -402,6 +402,7 @@ async function login(u, msg) {
     sessions: sessionsFor(u),
     chat: lobbyChat,
   });
+  resendPendingResults(u);
   if (passwordWasReset) {
     privateLine(u, 'Sua senha foi redefinida: a senha que você acabou de digitar é a sua nova senha.', 'password_was_reset', []);
   }
@@ -659,56 +660,94 @@ function teamFromText(text) {
 }
 let nextResultId = 1;
 
+// fim da partida (host ou convidado fechou o DuckStation): a sessao volta a esperar e pede o placar
+function endMatch(s) {
+  const wasPlaying = s.status === 'playing' && s.match && s.match.playerIds.length === 2;
+  s.status = 'waiting';
+  s.hostCode = '';
+  for (const id of s.players) s.ready[id] = false;
+  sessionChat(s, '', 'A partida terminou.', true, 'match_ended');
+  sendSessionToMembers(s);
+  if (wasPlaying) askResult(s); // os dois informam o placar (ranqueada: ranking; amistosa: so historico)
+  s.match = null;
+  broadcastSessions();
+  broadcastUsers();
+}
+
+// resultados esperando o placar, por id (continuam valendo mesmo se a sala fechar)
+const openResults = new Map();
+
+function onlineByPlayer(playerId) {
+  return [...users.values()].filter((m) => m.loggedIn && m.playerId === playerId);
+}
+
+function reportMessage(r) {
+  return {
+    type: 'report_result',
+    id: r.id,
+    p1: { nick: r.nicks[0] },
+    p2: { nick: r.nicks[1] },
+    timeout: Math.max(1, Math.round((r.deadline - Date.now()) / 1000)),
+    maxGames: MAX_RESULT_GAMES,
+    ranked: r.ranked,
+  };
+}
+
+// quem entrar de novo (caiu, reabriu o QuackOnline) com placar pendente recebe a janela outra vez
+function resendPendingResults(u) {
+  for (const s of openResults.values()) {
+    const r = s.result;
+    if (r && r.playerIds.includes(u.playerId) && !r.reports.has(u.playerId)) u.conn.send(reportMessage(r));
+  }
+}
+
+// aviso do resultado: no chat da sala e, para quem nao esta nela, so para o jogador
+function resultLine(s, r, text, system, key, args) {
+  const alive = sessions.get(s.id) === s;
+  if (alive) sessionChat(s, '', text, true, key, args);
+  for (const pid of r.playerIds) {
+    for (const m of onlineByPlayer(pid)) {
+      if (!alive || m.sessionId !== s.id) privateLine(m, text, key, args);
+    }
+  }
+}
+
 function askResult(s) {
-  const host = users.get(s.players[0]);
-  const guest = users.get(s.players[1]);
-  if (!host || !guest || !host.playerId || !guest.playerId) return;
+  if (!s.match || s.match.playerIds.length !== 2) return;
   if (s.result) finishResult(s, 'timeout');
 
   const r = {
     id: nextResultId++,
-    users: [host.id, guest.id],
-    playerIds: [host.playerId, guest.playerId],
-    nicks: [host.nick, guest.nick],
+    playerIds: [...s.match.playerIds],
+    nicks: [...s.match.nicks],
     reports: new Map(),
     timer: null,
+    deadline: Date.now() + RESULT_TIMEOUT_MS,
     ranked: !!s.rankedMatch,
   };
   r.timer = setTimeout(() => finishResult(s, 'timeout'), RESULT_TIMEOUT_MS);
   s.result = r;
-  for (const id of r.users) {
-    const m = users.get(id);
-    if (m) {
-      m.conn.send({
-        type: 'report_result',
-        id: r.id,
-        p1: { nick: r.nicks[0] },
-        p2: { nick: r.nicks[1] },
-        timeout: RESULT_TIMEOUT_MS / 1000,
-        maxGames: MAX_RESULT_GAMES,
-        ranked: r.ranked,
-      });
-    }
-  }
+  openResults.set(r.id, s);
+  for (const pid of r.playerIds) for (const m of onlineByPlayer(pid)) m.conn.send(reportMessage(r));
 }
 
 // amistosa: so o historico pessoal (sem pontos de rank)
 function finishFriendly(s, r, outcome, info) {
   if (outcome === 'timeout') {
-    sessionChat(s, '', 'Amistosa: o placar não foi informado pelos dois, então não foi para o histórico.', true, 'friendly_timeout');
+    resultLine(s, r, 'Amistosa: o placar não foi informado pelos dois, então não foi para o histórico.', true, 'friendly_timeout');
     return;
   }
   if (outcome === 'mismatch') {
-    sessionChat(s, '', 'Amistosa: os placares enviados não batem, então não foram para o histórico.', true, 'friendly_mismatch');
+    resultLine(s, r, 'Amistosa: os placares enviados não batem, então não foram para o histórico.', true, 'friendly_mismatch');
     return;
   }
   const games = info.goals;
   const g1 = games.reduce((t, g) => t + g[0], 0);
   const g2 = games.reduce((t, g) => t + g[1], 0);
   if (games.length === 1) {
-    sessionChat(
+    resultLine(
       s,
-      '',
+      r,
       `Amistosa registrada no histórico: ${r.nicks[0]} ${g1} x ${g2} ${r.nicks[1]}`,
       true,
       'friendly_ok',
@@ -719,9 +758,9 @@ function finishFriendly(s, r, outcome, info) {
   const w1 = games.filter((g) => g[0] > g[1]).length;
   const w2 = games.filter((g) => g[1] > g[0]).length;
   const dr = games.length - w1 - w2;
-  sessionChat(
+  resultLine(
     s,
-    '',
+    r,
     `Amistosas registradas no histórico (${games.length} partidas): ${r.nicks[0]} ${w1} vitória(s), ${r.nicks[1]} ${w2} vitória(s), ${dr} empate(s). Gols: ${g1} x ${g2}`,
     true,
     'friendly_ok_multi',
@@ -734,19 +773,19 @@ function finishResult(s, outcome, info) {
   if (!r) return;
   clearTimeout(r.timer);
   s.result = null;
-  for (const id of r.users) {
-    const m = users.get(id);
-    if (m) m.conn.send({ type: 'result_closed', id: r.id });
+  openResults.delete(r.id);
+  for (const pid of r.playerIds) {
+    for (const m of onlineByPlayer(pid)) m.conn.send({ type: 'result_closed', id: r.id });
   }
   if (!r.ranked) {
     finishFriendly(s, r, outcome, info);
-    sendSessionToMembers(s);
+    if (sessions.get(s.id) === s) sendSessionToMembers(s);
     return;
   }
   if (outcome === 'timeout') {
-    sessionChat(s, '', 'Resultado não informado pelos dois jogadores: a partida não contou para o ranking.', true, 'result_timeout');
+    resultLine(s, r, 'Resultado não informado pelos dois jogadores: a partida não contou para o ranking.', true, 'result_timeout');
   } else if (outcome === 'mismatch') {
-    sessionChat(s, '', 'Os resultados enviados não batem: a partida não contou para o ranking.', true, 'result_mismatch');
+    resultLine(s, r, 'Os resultados enviados não batem: a partida não contou para o ranking.', true, 'result_mismatch');
   } else if (outcome === 'ok') {
     const games = info.goals;
     const d1 = info.change.delta1;
@@ -759,35 +798,35 @@ function finishResult(s, outcome, info) {
       const w1 = games.filter((g) => g[0] > g[1]).length;
       const w2 = games.filter((g) => g[1] > g[0]).length;
       const dr = games.length - w1 - w2;
-      sessionChat(
+      resultLine(
         s,
-        '',
+        r,
         `Resultados confirmados (${games.length} partidas): ${r.nicks[0]} ${w1} vitória(s), ${r.nicks[1]} ${w2} vitória(s), ${dr} empate(s). Gols: ${g1} x ${g2}. Pontos: ${r.nicks[0]} ${sign(d1)}, ${r.nicks[1]} ${sign(d2)}`,
         true,
         'result_ok_multi',
         [r.nicks[0], r.nicks[1], String(games.length), String(w1), String(w2), String(dr), `${g1} x ${g2}`, sign(d1), sign(d2)]
       );
-      sendSessionToMembers(s);
+      if (sessions.get(s.id) === s) sendSessionToMembers(s);
       return;
     }
     const [g1, g2] = games[0];
-    sessionChat(
+    resultLine(
       s,
-      '',
+      r,
       `Resultado confirmado: ${r.nicks[0]} ${g1} x ${g2} ${r.nicks[1]} (${sign(d1)} / ${sign(d2)} pontos)`,
       true,
       'result_ok',
       [r.nicks[0], String(g1), String(g2), r.nicks[1], sign(d1), sign(d2)]
     );
   }
-  sendSessionToMembers(s);
+  if (sessions.get(s.id) === s) sendSessionToMembers(s);
 }
 
 async function receiveResult(u, msg) {
-  const s = sessions.get(u.sessionId);
+  const s = openResults.get(parseInt(msg.id, 10));
   if (!s || !s.result || s.result.id !== parseInt(msg.id, 10)) return;
   const r = s.result;
-  if (!r.users.includes(u.id)) return;
+  if (!u.playerId || !r.playerIds.includes(u.playerId)) return;
   // lista de placares (varias partidas antes de fechar o emulador); a versao antiga manda so g1/g2
   const raw = Array.isArray(msg.games) ? msg.games : [[msg.g1, msg.g2]];
   if (raw.length < 1 || raw.length > MAX_RESULT_GAMES) return;
@@ -802,13 +841,13 @@ async function receiveResult(u, msg) {
     games.push([g1, g2, team(game[2]), team(game[3])]);
   }
 
-  r.reports.set(u.id, games);
+  r.reports.set(u.playerId, games);
   if (r.reports.size < 2) {
-    sessionChat(s, '', `${u.nick} enviou o resultado. Esperando o outro jogador...`, true, 'result_waiting', [u.nick]);
+    resultLine(s, r, `${u.nick} enviou o resultado. Esperando o outro jogador...`, true, 'result_waiting', [u.nick]);
     return;
   }
 
-  const [a, b] = r.users.map((id) => r.reports.get(id));
+  const [a, b] = r.playerIds.map((pid) => r.reports.get(pid));
   if (JSON.stringify(a) !== JSON.stringify(b)) {
     finishResult(s, 'mismatch');
     return;
@@ -1290,6 +1329,11 @@ function handleMessage(u, msg) {
       if (!s || s.hostId !== u.id || !code) return;
       s.hostCode = code;
       s.status = 'playing';
+      // quem esta jogando (pela conta): vale mesmo se alguem cair e voltar durante a partida
+      {
+        const players = s.players.map((id) => users.get(id)).filter((m) => m && m.playerId);
+        s.match = { playerIds: players.map((m) => m.playerId), nicks: players.map((m) => m.nick) };
+      }
       sessionChat(s, '', 'Host pronto. Abrindo o DuckStation dos outros jogadores...', true, 'host_ready');
       for (const id of s.players) {
         if (id === s.hostId) continue;
@@ -1307,18 +1351,18 @@ function handleMessage(u, msg) {
     }
 
     case 'game_ended': {
-      // o host fechou a partida: a sessao volta a esperar
+      // o host fechou o DuckStation: a partida acabou
       const s = sessions.get(u.sessionId);
       if (!s || s.hostId !== u.id) return;
-      const wasPlaying = s.status === 'playing' && s.players.length === 2;
-      s.status = 'waiting';
-      s.hostCode = '';
-      for (const id of s.players) s.ready[id] = false;
-      sessionChat(s, '', 'A partida terminou.', true, 'match_ended');
-      sendSessionToMembers(s);
-      if (wasPlaying) askResult(s); // os dois informam o placar (ranqueada: ranking; amistosa: so historico)
-      broadcastSessions();
-      broadcastUsers();
+      endMatch(s);
+      return;
+    }
+
+    case 'player_closed': {
+      // o convidado fechou o DuckStation (no X, por exemplo): a partida tambem acabou
+      const s = sessions.get(u.sessionId);
+      if (!s || s.status !== 'playing' || !s.match || !s.match.playerIds.includes(u.playerId)) return;
+      endMatch(s);
       return;
     }
 
@@ -1432,7 +1476,7 @@ const server = http.createServer((req, res) => {
   // pagina simples (tambem serve para "acordar" o servidor em hospedagens gratuitas)
   const body = JSON.stringify({
     name: 'QuackOnline lobby',
-    version: 18,
+    version: 19,
     ok: true,
     users: [...users.values()].filter((u) => u.loggedIn).length,
     sessions: sessions.size,
